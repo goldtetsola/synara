@@ -148,7 +148,7 @@ import {
   getThreadDetailResumeCursor,
   setThreadDetailResumeCursor,
 } from "../threadDetailResumeCursors";
-import { hasPendingTurnDispatch } from "../pendingTurnDispatch";
+import { hasPendingTurnDispatch, subscribePendingTurnDispatch } from "../pendingTurnDispatch";
 import { derivePendingApprovals, derivePendingUserInputs } from "../pendingInteractionDerivation";
 import { canApplyThreadSnapshot, selectOrphanedThreadDetailIds } from "./-threadDetailOwnership";
 import {
@@ -3133,17 +3133,16 @@ function EventRouter() {
 
     const scheduleThreadDetailCatchupTick = (forceActive = false) => {
       if (disposed) return;
-      if (threadDetailCatchupTimer !== null) {
-        window.clearTimeout(threadDetailCatchupTimer);
-        threadDetailCatchupTimer = null;
-      }
       const hasWork = forceActive || hasActiveThreadDetailCatchupWork();
+      if (threadDetailCatchupTimer !== null) {
+        if (threadDetailCatchupSleepingIdle === !hasWork) return;
+        window.clearInterval(threadDetailCatchupTimer);
+      }
       threadDetailCatchupSleepingIdle = !hasWork;
       const delayMs = hasWork
         ? THREAD_DETAIL_CATCHUP_INTERVAL_MS
         : THREAD_DETAIL_CATCHUP_IDLE_INTERVAL_MS;
-      threadDetailCatchupTimer = window.setTimeout(() => {
-        threadDetailCatchupTimer = null;
+      threadDetailCatchupTimer = window.setInterval(() => {
         if (disposed) return;
         runThreadDetailCatchupTick();
         scheduleThreadDetailCatchupTick();
@@ -3157,9 +3156,8 @@ function EventRouter() {
       }
     };
 
-    const unsubscribeCatchupStoreWake = useStore.subscribe(() => {
-      wakeThreadDetailCatchupIfIdle();
-    });
+    const unsubscribeCatchupStoreWake = useStore.subscribe(wakeThreadDetailCatchupIfIdle);
+    const unsubscribeDispatchWake = subscribePendingTurnDispatch(wakeThreadDetailCatchupIfIdle);
 
     const handleDocumentVisibilityChange = () => {
       if (disposed || document.visibilityState !== "visible") return;
@@ -3285,6 +3283,7 @@ function EventRouter() {
       flushHibernatedTerminalAcks();
       unsubscribeVisibleThreads();
       unsubscribeCatchupStoreWake();
+      unsubscribeDispatchWake();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", handleDocumentVisibilityChange);
       }
@@ -3293,7 +3292,7 @@ function EventRouter() {
         shellSnapshotFallbackTimer = null;
       }
       if (threadDetailCatchupTimer !== null) {
-        window.clearTimeout(threadDetailCatchupTimer);
+        window.clearInterval(threadDetailCatchupTimer);
         threadDetailCatchupTimer = null;
       }
       needsProviderInvalidation = false;
