@@ -37,6 +37,14 @@ export function observeControllerAccount(
       reading = false;
     }
   };
+  const WATCHED_FALLBACK_POLL_MS = 60_000;
+  const UNWATCHED_POLL_MS = 5_000;
+  let poll: ReturnType<typeof setInterval> | undefined;
+  const startPoll = (intervalMs: number) => {
+    if (poll) clearInterval(poll);
+    poll = setInterval(() => void check(), intervalMs);
+    poll.unref();
+  };
   let watcher: fs.FSWatcher | undefined;
   try {
     const file = path.basename(accountCredentialsPath(baseDir));
@@ -46,16 +54,16 @@ export function observeControllerAccount(
     watcher.on("error", () => {
       watcher?.close();
       watcher = undefined;
+      if (!stopped) startPoll(UNWATCHED_POLL_MS);
     });
   } catch {
     /* Atomic writes are still observed by the bounded poll. */
   }
-  const poll = setInterval(() => void check(), 5_000);
-  poll.unref();
+  startPoll(watcher ? WATCHED_FALLBACK_POLL_MS : UNWATCHED_POLL_MS);
   void check();
   return () => {
     stopped = true;
     watcher?.close();
-    clearInterval(poll);
+    if (poll) clearInterval(poll);
   };
 }
