@@ -7,7 +7,8 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
-  type EmptyRouteRestoreRecoveryState,
+  type ThreadRouteRecoveryState,
+  resolveThreadRouteRecoveryState,
   shouldHoldMissingThreadRouteFallback,
   shouldStartMissingThreadRouteRecovery,
 } from "../chatRouteRestore";
@@ -62,8 +63,14 @@ function ChatThreadRouteContent() {
     draftProjectId: draftThreadState?.projectId ?? null,
   });
   const navigate = useNavigate();
-  const [missingThreadRecoveryState, setMissingThreadRecoveryState] =
-    useState<EmptyRouteRestoreRecoveryState>("idle");
+  const [missingThreadRecovery, setMissingThreadRecovery] =
+    useState<ThreadRouteRecoveryState | null>(null);
+  // Derived per thread id: a state recorded for the previous route reads as "idle" here,
+  // even in the commit before the deferred reset below lands.
+  const missingThreadRecoveryState = resolveThreadRouteRecoveryState(
+    missingThreadRecovery,
+    threadId,
+  );
   const mountedRef = useRef(true);
   const missingThreadRecoveryRunRef = useRef(0);
   // Synchronous re-entry guard: the "pending" transition below is deferred (async
@@ -81,10 +88,11 @@ function ChatThreadRouteContent() {
   useEffect(() => {
     // Invalidate any in-flight recovery and start a fresh episode for the new
     // thread route. The run bump + guard reset are synchronous (so a stale async
-    // completion cannot stamp "done"); the state reset is deferred async setState.
+    // completion cannot stamp "done"); the state reset is deferred async setState,
+    // and until it lands the state is already read as "idle" for the new thread.
     missingThreadRecoveryRunRef.current += 1;
     recoveryStartedRef.current = false;
-    const timer = window.setTimeout(() => setMissingThreadRecoveryState("idle"), 0);
+    const timer = window.setTimeout(() => setMissingThreadRecovery(null), 0);
     return () => window.clearTimeout(timer);
   }, [threadId]);
 
@@ -92,7 +100,7 @@ function ChatThreadRouteContent() {
     if (routeThreadExists && missingThreadRecoveryState !== "idle") {
       missingThreadRecoveryRunRef.current += 1;
       recoveryStartedRef.current = false;
-      const timer = window.setTimeout(() => setMissingThreadRecoveryState("idle"), 0);
+      const timer = window.setTimeout(() => setMissingThreadRecovery(null), 0);
       return () => window.clearTimeout(timer);
     }
     return undefined;
@@ -119,7 +127,7 @@ function ChatThreadRouteContent() {
         // was invalidated in the meantime.
         const pendingTimer = window.setTimeout(() => {
           if (missingThreadRecoveryRunRef.current === recoveryRun) {
-            setMissingThreadRecoveryState("pending");
+            setMissingThreadRecovery({ threadId, state: "pending" });
           }
         }, 0);
         const fallbackDelay = waitForEmptyRouteRestoreFallbackDelay();
@@ -129,7 +137,7 @@ function ChatThreadRouteContent() {
           .finally(() => {
             window.clearTimeout(pendingTimer);
             if (mountedRef.current && missingThreadRecoveryRunRef.current === recoveryRun) {
-              setMissingThreadRecoveryState("done");
+              setMissingThreadRecovery({ threadId, state: "done" });
             }
           });
         return;
