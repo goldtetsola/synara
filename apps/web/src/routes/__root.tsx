@@ -1768,6 +1768,7 @@ function EventRouter() {
           : null;
       if (mustReleaseBeforeSubscribing && unsubscribePromise) {
         await unsubscribePromise;
+        if (disposed) return;
       }
 
       for (const threadId of additions) {
@@ -1795,7 +1796,9 @@ function EventRouter() {
     const enqueueThreadSubscriptionOperation = (operation: () => Promise<void>) => {
       reconcileThreadSubscriptionsChain = reconcileThreadSubscriptionsChain
         .catch(() => undefined)
-        .then(operation);
+        .then(() => {
+          if (!disposed) return operation();
+        });
       return reconcileThreadSubscriptionsChain;
     };
 
@@ -2050,7 +2053,7 @@ function EventRouter() {
               api.orchestration.unsubscribeThread({ threadId }).catch(() => undefined),
             ),
           );
-          await reconcileThreadSubscriptions(visibleThreadIdsRef.current);
+          if (!disposed) await reconcileThreadSubscriptions(visibleThreadIdsRef.current);
         });
         await Promise.all([subscribeShellPromise, reconcileThreadsPromise]);
       })().finally(() => {
@@ -2369,7 +2372,12 @@ function EventRouter() {
       threadId: ThreadId,
       targetSequence?: number,
     ): Promise<number | null> => {
-      if (disposed || threadStates.get(threadId, "replayRequestInFlight")) {
+      const generation = threadStates.get(threadId, "subscriptionGeneration");
+      if (
+        disposed ||
+        generation === undefined ||
+        threadStates.get(threadId, "replayRequestInFlight")
+      ) {
         return null;
       }
       const fromSequence = threadStates.get(threadId, "snapshotSequence");
@@ -2379,12 +2387,15 @@ function EventRouter() {
       ) {
         return null;
       }
+      const ownsReplay = () =>
+        !disposed && threadStates.get(threadId, "subscriptionGeneration") === generation;
       threadStates.set(threadId, "replayRequestInFlight", true);
       // Promise chain keeps the run-always cleanup (finally) and lets a replay
       // rejection propagate to callers exactly as the try/finally did.
       return await api.orchestration
         .replayEvents(fromSequence, threadId)
         .then((replayedEvents) => {
+          if (!ownsReplay()) return null;
           let appliedEventCount = 0;
           for (const event of replayedEvents
             .filter((candidate) => isThreadDetailEventForThread(candidate, threadId))
@@ -2414,7 +2425,7 @@ function EventRouter() {
           return appliedEventCount;
         })
         .finally(() => {
-          threadStates.clear(threadId, "replayRequestInFlight");
+          if (ownsReplay()) threadStates.clear(threadId, "replayRequestInFlight");
         });
     };
 
