@@ -3082,6 +3082,19 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  const getLatestTurnByThreadId: ProjectionSnapshotQueryShape["getLatestTurnByThreadId"] = (
+    threadId,
+  ) =>
+    getLatestTurnRowByThread({ threadId }).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.getLatestTurnByThreadId:query",
+          "ProjectionSnapshotQuery.getLatestTurnByThreadId:decodeRow",
+        ),
+      ),
+      Effect.map((row) => Option.getOrNull(Option.map(row, toProjectedLatestTurn))),
+    );
+
   const getThreadCheckpointContextThreadRow = SqlSchema.findOneOption({
     Request: ThreadIdLookupInput,
     Result: ProjectionThreadCheckpointContextThreadRowSchema,
@@ -4812,6 +4825,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     getFirstActiveThreadIdByProjectId,
     getThreadCheckpointContext,
     getThreadTurnDiffContext,
+    getLatestTurnByThreadId,
     listGeneratedImageActivitiesByTurn,
     listTaskLifecycleActivitiesByThreads,
     getFullThreadDiffContext,
