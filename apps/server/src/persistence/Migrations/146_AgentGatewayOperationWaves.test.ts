@@ -33,7 +33,7 @@ it.effect("preserves existing operation rows and accepts distinct requests in th
     assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 145 }), [
       [145, "ProjectionThreadSessionSteering"],
     ]);
-    assert.deepEqual(yield* runMigrations(), [
+    assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 147 }), [
       [146, "AgentGatewayOperationWaves"],
       [147, "ManagedAttachmentThumbnailQuota"],
     ]);
