@@ -22,6 +22,7 @@ import ForkSourceMessageMigration from "./Migrations/134_ProjectionThreadsForkSo
 import WorkspaceInitializationMigration from "./Migrations/133_ProjectionTurnsWorkspaceInitialization.ts";
 import UsageLimitRecoveryMigration from "./Migrations/141_ProjectionThreadsUsageLimitRecovery.ts";
 import SessionSteeringMigration from "./Migrations/145_ProjectionThreadSessionSteering.ts";
+import ParallelRunsMigration from "./Migrations/148_ParallelRuns.ts";
 import SpacesMigration from "./Migrations/079_Spaces.ts";
 import { SqlitePersistenceMemory } from "./Layers/Sqlite.ts";
 
@@ -78,6 +79,52 @@ const tableIndexNames = (sql: SqlClient.SqlClient, tableName: string) =>
   sql<{ readonly name: string }>`
     SELECT name FROM pragma_index_list(${tableName})
   `.pipe(Effect.map((rows) => rows.map((row) => row.name)));
+
+it.effect("adds Parallel Runs after all released migrations", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations({ toMigrationInclusive: 147 });
+    const releasedTracker = yield* trackerRows(sql);
+    assert.notInclude(yield* projectionThreadsColumnNames(sql), "parallel_run_json");
+
+    assert.deepStrictEqual(yield* runMigrations(), [[148, "ParallelRuns"]]);
+    assert.deepStrictEqual(yield* trackerRows(sql), [
+      ...releasedTracker,
+      { migration_id: 148, name: "ParallelRuns" },
+    ]);
+    assert.include(yield* projectionThreadsColumnNames(sql), "parallel_run_json");
+  }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+);
+
+it.effect("upgrades the Parallel Runs draft tracker without losing a saved batch", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations({ toMigrationInclusive: 134 });
+    yield* ParallelRunsMigration;
+    yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES (135, 'ParallelRuns')`;
+    const batch = JSON.stringify({ runId: "draft-run", index: 0, count: 2 });
+    yield* sql`INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, parallel_run_json)
+      VALUES ('draft-thread', 'project', 'Saved batch', '2026-10-10', '2026-10-10', ${batch})`;
+
+    const backupPlan = yield* inspectMigrationBackupPlan;
+    assert.isNotNull(backupPlan);
+    assert.isFalse("lineageDivergence" in backupPlan!);
+    const applied = yield* runMigrations();
+    assert.deepStrictEqual(
+      applied,
+      migrationEntries.filter(([id]) => id >= 135).map(([id, name]) => [id, name]),
+    );
+    assert.include(
+      yield* tableIndexNames(sql, "projection_thread_messages"),
+      "idx_projection_thread_messages_turn_activity",
+    );
+    assert.deepStrictEqual(
+      yield* sql`SELECT parallel_run_json FROM projection_threads WHERE thread_id = 'draft-thread'`,
+      [{ parallel_run_json: batch }],
+    );
+    assert.deepStrictEqual(yield* runMigrations(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+);
 
 it.effect(
   "preserves existing provider sessions and negotiated values when the steering migration replays",
@@ -214,7 +261,7 @@ layer("reconcileMigrationLineage", (it) => {
       const executed = yield* runMigrations();
       assert.deepStrictEqual(
         executed.map(([id]) => id),
-        [136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147],
+        [136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148],
       );
       assert.deepStrictEqual(yield* read(), before);
       assert.deepStrictEqual(
@@ -795,6 +842,7 @@ managedAttachmentsLegacyLayer("managed attachment migration after private migrat
         [145, "ProjectionThreadSessionSteering"],
         [146, "AgentGatewayOperationWaves"],
         [147, "ManagedAttachmentThumbnailQuota"],
+        [148, "ParallelRuns"],
       ]);
 
       const tracker = yield* trackerRows(sql);
@@ -894,6 +942,7 @@ managedAttachmentsLegacyLayer("managed attachment migration after private migrat
           { migration_id: 145, name: "ProjectionThreadSessionSteering" },
           { migration_id: 146, name: "AgentGatewayOperationWaves" },
           { migration_id: 147, name: "ManagedAttachmentThumbnailQuota" },
+          { migration_id: 148, name: "ParallelRuns" },
         ],
       );
       const groupConfigColumns = yield* sql<{ readonly name: string }>`
@@ -1073,6 +1122,7 @@ agentGatewayRetentionLegacyLayer(
           [145, "ProjectionThreadSessionSteering"],
           [146, "AgentGatewayOperationWaves"],
           [147, "ManagedAttachmentThumbnailQuota"],
+          [148, "ParallelRuns"],
         ]);
 
         const columns = yield* sql<{ readonly name: string }>`
@@ -1215,6 +1265,7 @@ spacesMigrationCollisionLayer("Spaces migration after the private migration 70 c
         [145, "ProjectionThreadSessionSteering"],
         [146, "AgentGatewayOperationWaves"],
         [147, "ManagedAttachmentThumbnailQuota"],
+        [148, "ParallelRuns"],
       ]);
 
       const tracker = yield* trackerRows(sql);
@@ -1298,6 +1349,7 @@ spacesMigrationCollisionLayer("Spaces migration after the private migration 70 c
           [145, "ProjectionThreadSessionSteering"],
           [146, "AgentGatewayOperationWaves"],
           [147, "ManagedAttachmentThumbnailQuota"],
+          [148, "ParallelRuns"],
         ],
       );
 
@@ -1435,6 +1487,7 @@ spacesMigrationCollisionLayer("Spaces migration after the private migration 70 c
         [145, "ProjectionThreadSessionSteering"],
         [146, "AgentGatewayOperationWaves"],
         [147, "ManagedAttachmentThumbnailQuota"],
+        [148, "ParallelRuns"],
       ]);
 
       const tracker = yield* trackerRows(sql);
@@ -1514,6 +1567,7 @@ spacesMigrationCollisionLayer("Spaces migration after the private migration 70 c
           [145, "ProjectionThreadSessionSteering"],
           [146, "AgentGatewayOperationWaves"],
           [147, "ManagedAttachmentThumbnailQuota"],
+          [148, "ParallelRuns"],
         ],
       );
       const preservedSpaces = yield* sql<{ readonly spaceId: string }>`

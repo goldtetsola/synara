@@ -170,6 +170,7 @@ import Migration0144 from "./Migrations/144_ProjectionThreadsPullRequestLinks.ts
 import Migration0145 from "./Migrations/145_ProjectionThreadSessionSteering.ts";
 import Migration0146 from "./Migrations/146_AgentGatewayOperationWaves.ts";
 import Migration0147 from "./Migrations/147_ManagedAttachmentThumbnailQuota.ts";
+import Migration0148 from "./Migrations/148_ParallelRuns.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -333,6 +334,7 @@ export const migrationEntries = [
   [145, "ProjectionThreadSessionSteering", Migration0145],
   [146, "AgentGatewayOperationWaves", Migration0146],
   [147, "ManagedAttachmentThumbnailQuota", Migration0147],
+  [148, "ParallelRuns", Migration0148],
 ] as const;
 
 export const makeMigrationLoader = (throughId?: number) =>
@@ -433,7 +435,7 @@ export const findFirstMigrationLineageDivergence = (
   migrationEntries.find(([id, name]) => id <= highWaterMark && recordedNamesById.get(id) !== name);
 
 /**
- * A tracker identity that a *released* Synara build wrote for a migration whose
+ * A tracker identity that an earlier Synara build wrote for a migration whose
  * canonical ID later changed.
  *
  * v0.5.5 shipped `[54, "ProjectPullRequestPins"]`; v0.6.0 reserved 54 for the
@@ -471,6 +473,13 @@ export const MIGRATION_LINEAGE_ALIASES: readonly MigrationLineageAlias[] = [
     historicalName: "ProjectPullRequestPins",
     currentId: 69,
     historicalSlotRequiresRerun: false,
+  },
+  {
+    // The Parallel Runs draft used 135 before main released the turn activity index.
+    historicalId: 135,
+    historicalName: "ParallelRuns",
+    currentId: 148,
+    historicalSlotRequiresRerun: true,
   },
 ];
 
@@ -541,7 +550,7 @@ export const planMigrationLineageAliasRepairs = (
  * {@link LAST_SHARED_LINEAGE_MIGRATION_ID} is idempotent, so re-running them
  * over a legacy-evolved schema is safe and loses no data.
  *
- * Divergences caused by Synara renumbering one of its *own* released
+ * Divergences caused by Synara renumbering one of its own
  * migrations are handled first and separately, through
  * {@link MIGRATION_LINEAGE_ALIASES}: those trackers are repaired in place
  * rather than truncated, because the rows below the divergence are genuinely

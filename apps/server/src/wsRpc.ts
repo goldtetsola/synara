@@ -217,6 +217,7 @@ import {
 } from "./managedAttachmentPrincipal";
 import { Open } from "./open";
 import { makeEditorDiscovery } from "./editorDiscovery";
+import { startParallelRun } from "./parallelRuns";
 import {
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
@@ -1771,6 +1772,30 @@ const makeWsRpcHandlersLayer = () =>
                 );
             }),
             "Failed to resolve the original message delivery.",
+          ),
+        [ORCHESTRATION_WS_METHODS.startParallelRun]: (input) =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const principal = yield* CurrentManagedAttachmentPrincipal;
+              if (
+                principal.ownerId.startsWith("remote-device:") &&
+                parseComputerInvocation(input.prompt)
+              ) {
+                return yield* new WsRpcError({ message: REMOTE_NATIVE_UNAVAILABLE });
+              }
+
+              return yield* startParallelRun(input, {
+                git,
+                query: projectionReadModelQuery,
+                dispatch: (command) =>
+                  normalizeDispatchCommand({ command }).pipe(
+                    Effect.flatMap(({ command: normalized }) =>
+                      dispatchOrchestrationCommand(normalized),
+                    ),
+                  ),
+              });
+            }),
+            "Failed to start parallel run",
           ),
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
           rpcEffect(
