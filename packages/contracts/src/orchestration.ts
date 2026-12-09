@@ -1733,6 +1733,13 @@ const ThreadArchiveCommand = Schema.Struct({
   threadId: ThreadId,
 });
 
+const ThreadParallelRunKeepCommand = Schema.Struct({
+  type: Schema.Literal("thread.parallel-run.keep"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  runId: TrimmedNonEmptyString,
+});
+
 const ThreadUnarchiveCommand = Schema.Struct({
   type: Schema.Literal("thread.unarchive"),
   commandId: CommandId,
@@ -2156,6 +2163,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadForkCreateCommand,
   ThreadDeleteCommand,
   ThreadArchiveCommand,
+  ThreadParallelRunKeepCommand,
   ThreadUnarchiveCommand,
   ThreadMetaUpdateCommand,
   ThreadPullRequestLinkCommand,
@@ -2196,6 +2204,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadForkCreateCommand,
   ThreadDeleteCommand,
   ThreadArchiveCommand,
+  ThreadParallelRunKeepCommand,
   ThreadUnarchiveCommand,
   ThreadMetaUpdateCommand,
   ThreadPullRequestLinkCommand,

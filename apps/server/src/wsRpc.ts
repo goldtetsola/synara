@@ -59,6 +59,7 @@ import {
   WsProjectAgentRpcGroup,
   WsRpcError,
   PullRequestsUnavailableError,
+  type ClientOrchestrationCommand,
   type DeviceEvent,
   type ComputerEvent,
   type GitRemoveWorktreeInput,
@@ -227,6 +228,7 @@ import {
   makeDispatchCommandNormalizer,
   withoutRemoteResumeComputerGrant,
 } from "./orchestration/dispatchCommandNormalization";
+import { isServerOwnedParallelRunCommand } from "./orchestration/parallelRunIdentity";
 import { makeRemoteThreadHandoffHandlers } from "./orchestration/remoteThreadHandoff";
 import { OrchestrationCommandReceiptRepository } from "./persistence/Services/OrchestrationCommandReceipts";
 import { sanitizeOrchestrationEventProviderOptions } from "./orchestration/providerOptionsSecurity";
@@ -325,6 +327,7 @@ import {
   makeCursorSafeSnapshotLiveStream,
   makeResnapshotEscalationTracker,
 } from "./wsSnapshotLiveStream";
+import { toWireShellSnapshot, toWireThreadShell } from "./wsOrchestrationShell";
 import { PullRequestService } from "./pullRequests/Services/PullRequestService";
 import { PullRequestAutoFixService } from "./pullRequestAutoFix/Services/PullRequestAutoFixService";
 import { ComposerPredictionService } from "./composerPrediction/Services/ComposerPredictionService";
@@ -438,6 +441,15 @@ function readDescendantProcesses(rootPid: number): Promise<ProcessTableRow[]> {
     );
   });
 }
+
+const requireClientOwnedParallelRunCommand = (command: ClientOrchestrationCommand) =>
+  isServerOwnedParallelRunCommand(command)
+    ? Effect.fail(
+        new WsRpcError({
+          message: "Parallel run attempt identities and metadata are reserved by the server.",
+        }),
+      )
+    : Effect.void;
 
 export function toWsRpcError(cause: unknown, fallbackMessage: string) {
   if (Schema.is(WsRpcError)(cause)) {
@@ -1414,7 +1426,7 @@ const makeWsRpcHandlersLayer = () =>
                   Option.map(thread, (nextThread) => ({
                     kind: "thread-upserted" as const,
                     sequence: event.sequence,
-                    thread: nextThread,
+                    thread: toWireThreadShell(nextThread),
                   })),
                 ),
                 Effect.catch(() => Effect.succeed(Option.none())),
@@ -1475,11 +1487,12 @@ const makeWsRpcHandlersLayer = () =>
         readBinding: readRemoteAccountBinding,
         remoteEntitlement: () => accountSession.remoteEntitlement(),
       });
+      const orchestrationCommandReceipts = yield* OrchestrationCommandReceiptRepository;
       const threadHandoff = makeRemoteThreadHandoffHandlers({
         environment: serverEnvironment,
         registry: hostConnectionRegistry,
         projection: projectionReadModelQuery,
-        receipts: yield* OrchestrationCommandReceiptRepository,
+        receipts: orchestrationCommandReceipts,
         discovery: providerDiscoveryService,
         settings: serverSettings,
         fileSystem,
@@ -1751,6 +1764,7 @@ const makeWsRpcHandlersLayer = () =>
         [ORCHESTRATION_WS_METHODS.settleTurnDispatch]: ({ command }) =>
           rpcEffect(
             Effect.gen(function* () {
+              yield* requireClientOwnedParallelRunCommand(command);
               if (command.commandId.startsWith(REMOTE_THREAD_HANDOFF_COMMAND_PREFIX))
                 return yield* new WsRpcError({
                   message: "This command ID is reserved by the server.",
@@ -1787,6 +1801,7 @@ const makeWsRpcHandlersLayer = () =>
               return yield* startParallelRun(input, {
                 git,
                 query: projectionReadModelQuery,
+                getCommandReceipt: orchestrationCommandReceipts.getByCommandId,
                 dispatch: (command) =>
                   normalizeDispatchCommand({ command }).pipe(
                     Effect.flatMap(({ command: normalized }) =>
@@ -1800,6 +1815,7 @@ const makeWsRpcHandlersLayer = () =>
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
           rpcEffect(
             Effect.gen(function* () {
+              yield* requireClientOwnedParallelRunCommand(command);
               // Only the authenticated receiver may assign cross-computer provenance or receipts.
               if (
                 command.commandId.startsWith(REMOTE_THREAD_HANDOFF_COMMAND_PREFIX) ||
@@ -1889,10 +1905,12 @@ const makeWsRpcHandlersLayer = () =>
           ),
         [ORCHESTRATION_WS_METHODS.getShellSnapshot]: () =>
           rpcEffect(
-            projectionReadModelQuery.getShellSnapshot({
-              verifyEmptyThreads: true,
-              includeLatestReplyPreview: true,
-            }),
+            projectionReadModelQuery
+              .getShellSnapshot({
+                verifyEmptyThreads: true,
+                includeLatestReplyPreview: true,
+              })
+              .pipe(Effect.map(toWireShellSnapshot)),
             "Failed to load orchestration shell snapshot",
           ),
         [ORCHESTRATION_WS_METHODS.getThreadDetailSnapshot]: (input) =>
@@ -2031,6 +2049,7 @@ const makeWsRpcHandlersLayer = () =>
               snapshot: projectionReadModelQuery
                 .getShellSnapshot({ includeLatestReplyPreview: true })
                 .pipe(
+                  Effect.map(toWireShellSnapshot),
                   Effect.mapError((cause) => toWsRpcError(cause, "Failed to load shell snapshot")),
                 ),
               snapshotSequence: (snapshot) => snapshot.snapshotSequence,

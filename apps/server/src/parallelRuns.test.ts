@@ -24,6 +24,7 @@ import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnap
 import { OrchestrationEventStoreLive } from "./persistence/Layers/OrchestrationEventStore";
 import { OrchestrationCommandReceiptRepositoryLive } from "./persistence/Layers/OrchestrationCommandReceipts";
 import { ProviderRuntimeEventRepositoryLive } from "./persistence/Layers/ProviderRuntimeEvents";
+import { OrchestrationCommandReceiptRepository } from "./persistence/Services/OrchestrationCommandReceipts";
 import { makeSqlitePersistenceLive } from "./persistence/Layers/Sqlite";
 import { ServerSettingsService } from "./serverSettings";
 import { startParallelRun } from "./parallelRuns";
@@ -70,9 +71,7 @@ it("persists the entire batch before a real Git lock failure and preserves a nes
     await fs.mkdir(path.dirname(lock), { recursive: true });
     await fs.writeFile(lock, "held by another Git operation");
     await expect(
-      h.runtime.runPromise(
-        startParallelRun(h.input, { git: h.core, query: h.query, dispatch: h.dispatch }),
-      ),
+      h.runtime.runPromise(startParallelRun(h.input, { ...h, git: h.core })),
     ).rejects.toThrow();
     const pending = (await h.runtime.runPromise(h.query.getShellSnapshot())).threads.filter(
       (thread) => thread.parallelRun?.runId === h.input.runId,
@@ -88,9 +87,8 @@ it("persists the entire batch before a real Git lock failure and preserves a nes
     git(h.repo, "commit", "-m", "source moved");
     const result = await h.runtime.runPromise(
       startParallelRun(pending[0]!.parallelRun!.request!, {
+        ...h,
         git: h.core,
-        query: h.query,
-        dispatch: h.dispatch,
       }),
     );
     expect(result.baseCommit).toBe(base);
@@ -128,9 +126,12 @@ async function openRuntime(root: string, repo: string) {
   const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
   const query = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
   const core = await runtime.runPromise(Effect.service(GitCore));
+  const { getByCommandId: getCommandReceipt } = await runtime.runPromise(
+    Effect.service(OrchestrationCommandReceiptRepository),
+  );
   const dispatch: Parameters<typeof startParallelRun>[1]["dispatch"] = (command) =>
     engine.dispatch(command as OrchestrationCommand);
-  return { runtime, engine, query, core, dispatch };
+  return { runtime, engine, query, core, dispatch, getCommandReceipt };
 }
 
 async function harness() {
@@ -202,8 +203,8 @@ it("stages distinct real worktrees at one frozen commit and retries an acknowled
     await expect(
       h.runtime.runPromise(
         startParallelRun(h.input, {
+          ...h,
           git: h.core,
-          query: h.query,
           dispatch: (command) =>
             h.dispatch(command).pipe(
               Effect.flatMap((receipt) => {
@@ -221,17 +222,48 @@ it("stages distinct real worktrees at one frozen commit and retries an acknowled
         }),
       ),
     ).rejects.toThrow("lost response");
+    const admittedAttempt = ThreadId.makeUnsafe(`parallel-${h.input.runId}-1`);
+    const laterSelection = { ...selection, model: "gpt-5.5" };
+    await h.runtime.runPromise(
+      h.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.makeUnsafe("change-admitted-attempt-model"),
+        threadId: admittedAttempt,
+        modelSelection: laterSelection,
+      }),
+    );
+    await h.runtime.runPromise(
+      h.engine.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.makeUnsafe("change-admitted-attempt-runtime"),
+        threadId: admittedAttempt,
+        runtimeMode: "full-access",
+        createdAt: h.input.createdAt,
+      }),
+    );
+    await h.runtime.runPromise(
+      h.engine.dispatch({
+        type: "thread.interaction-mode.set",
+        commandId: CommandId.makeUnsafe("change-admitted-attempt-interaction"),
+        threadId: admittedAttempt,
+        interactionMode: "plan",
+        createdAt: h.input.createdAt,
+      }),
+    );
     git(h.repo, "add", ".");
     git(h.repo, "commit", "-m", "source moved");
-    const result = await h.runtime.runPromise(
-      startParallelRun(h.input, { git: h.core, query: h.query, dispatch: h.dispatch }),
-    );
+    const result = await h.runtime.runPromise(startParallelRun(h.input, { ...h, git: h.core }));
     expect(result.baseCommit).toBe(base);
     const snapshot = await h.runtime.runPromise(h.query.getSnapshot());
     const attempts = snapshot.threads.filter(
       (thread) => thread.parallelRun?.runId === h.input.runId,
     );
     expect(attempts).toHaveLength(3);
+    expect(attempts.find((thread) => thread.id === admittedAttempt)).toMatchObject({
+      modelSelection: laterSelection,
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+    });
     expect(new Set(attempts.map((thread) => thread.worktreePath)).size).toBe(3);
     for (const attempt of attempts) {
       expect(attempt.parentThreadId).toBeNull();
@@ -248,10 +280,7 @@ it("stages distinct real worktrees at one frozen commit and retries an acknowled
     ).rejects.toMatchObject({ code: "ENOENT" });
     await expect(
       h.runtime.runPromise(
-        startParallelRun(
-          { ...h.input, prompt: "changed task" },
-          { git: h.core, query: h.query, dispatch: h.dispatch },
-        ),
+        startParallelRun({ ...h.input, prompt: "changed task" }, { ...h, git: h.core }),
       ),
     ).rejects.toThrow("already bound");
   } finally {
@@ -264,13 +293,80 @@ it("refuses an oversized batch before creating any attempt", async () => {
   try {
     await expect(
       h.runtime.runPromise(
-        startParallelRun(
-          { ...h.input, attempts: Array(4).fill(selection) },
-          { git: h.core, query: h.query, dispatch: h.dispatch },
-        ),
+        startParallelRun({ ...h.input, attempts: Array(4).fill(selection) }, { ...h, git: h.core }),
       ),
     ).rejects.toThrow("two or three");
     expect(git(h.repo, "worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(1);
+  } finally {
+    await h.runtime.dispose();
+  }
+}, 30_000);
+
+it("preserves a pending attempt's permission change at serialized turn admission", async () => {
+  const h = await harness();
+  try {
+    const pendingAttempt = ThreadId.makeUnsafe(`parallel-${h.input.runId}-1`);
+    await expect(
+      h.runtime.runPromise(
+        startParallelRun(
+          { ...h.input, runtimeMode: "full-access" },
+          {
+            ...h,
+            git: h.core,
+            dispatch: (command) =>
+              command.type === "thread.turn.start" && command.threadId === pendingAttempt
+                ? h.engine
+                    .dispatch({
+                      type: "thread.runtime-mode.set",
+                      commandId: CommandId.makeUnsafe("limit-unadmitted-attempt"),
+                      threadId: pendingAttempt,
+                      runtimeMode: "approval-required",
+                      createdAt: h.input.createdAt,
+                    })
+                    .pipe(Effect.andThen(h.dispatch(command)))
+                : h.dispatch(command),
+          },
+        ),
+      ),
+    ).rejects.toThrow("The unfinished parallel attempt changed");
+
+    const attempts = (await h.runtime.runPromise(h.query.getSnapshot())).threads.filter(
+      (thread) => thread.parallelRun?.runId === h.input.runId,
+    );
+    expect(attempts).toHaveLength(3);
+    expect(attempts.find((thread) => thread.id === pendingAttempt)).toMatchObject({
+      runtimeMode: "approval-required",
+      session: null,
+      messages: [],
+    });
+    expect(attempts.filter((thread) => thread.messages.length > 0)).toHaveLength(1);
+  } finally {
+    await h.runtime.dispose();
+  }
+}, 30_000);
+
+it("stages and admits a shared run once when clients launch concurrently", async () => {
+  const h = await harness();
+  try {
+    const [first, second] = await h.runtime.runPromise(
+      Effect.all(
+        [
+          startParallelRun(h.input, { ...h, git: h.core }),
+          startParallelRun(h.input, { ...h, git: h.core }),
+        ],
+        { concurrency: "unbounded" },
+      ),
+    );
+    expect(second).toEqual(first);
+    const attempts = (await h.runtime.runPromise(h.query.getSnapshot())).threads.filter(
+      (thread) => thread.parallelRun?.runId === h.input.runId,
+    );
+    expect(attempts).toHaveLength(3);
+    expect(new Set(attempts.map((thread) => thread.worktreePath)).size).toBe(3);
+    expect(
+      attempts.map((thread) => thread.messages.filter((message) => message.role === "user").length),
+    ).toEqual([1, 1, 1]);
+    expect(git(h.repo, "worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(4);
   } finally {
     await h.runtime.dispose();
   }
@@ -284,8 +380,8 @@ it("recovers a partially staged launch from persisted metadata before starting a
     await expect(
       h.runtime.runPromise(
         startParallelRun(h.input, {
+          ...h,
           git: h.core,
-          query: h.query,
           dispatch: (command) =>
             h.dispatch(command).pipe(
               Effect.flatMap((receipt) => {
@@ -312,7 +408,7 @@ it("recovers a partially staged launch from persisted metadata before starting a
     git(h.repo, "add", ".");
     git(h.repo, "commit", "-m", "later");
     const recovered = await h.runtime.runPromise(
-      startParallelRun(savedRequest, { git: h.core, query: h.query, dispatch: h.dispatch }),
+      startParallelRun(savedRequest, { ...h, git: h.core }),
     );
     expect(recovered.baseCommit).toBe(base);
     const attempts = (await h.runtime.runPromise(h.query.getShellSnapshot())).threads.filter(
@@ -357,8 +453,8 @@ it.each([
       await expect(
         h.runtime.runPromise(
           startParallelRun(h.input, {
+            ...h,
             git: h.core,
-            query: h.query,
             dispatch: (command) => {
               if (
                 command.type === "thread.meta.update" &&
@@ -406,9 +502,8 @@ it.each([
 
       const recovered = await reopened.runtime.runPromise(
         startParallelRun(savedRequest, {
+          ...reopened,
           git: reopened.core,
-          query: reopened.query,
-          dispatch: reopened.dispatch,
         }),
       );
       const attempts = await reopened.runtime.runPromise(
@@ -430,3 +525,179 @@ it.each([
   },
   30_000,
 );
+
+it("keeps a moved, unstarted worktree and refuses to launch the partial batch", async () => {
+  const h = await harness();
+  try {
+    await expect(
+      h.runtime.runPromise(
+        startParallelRun(h.input, {
+          ...h,
+          git: h.core,
+          dispatch: (command) =>
+            h
+              .dispatch(command)
+              .pipe(
+                Effect.flatMap((receipt) =>
+                  command.type === "thread.meta.update"
+                    ? Effect.fail(new Error("interrupted after worktree attachment"))
+                    : Effect.succeed(receipt),
+                ),
+              ),
+        }),
+      ),
+    ).rejects.toThrow("interrupted after worktree attachment");
+    const pending = (await h.runtime.runPromise(h.query.getShellSnapshot())).threads.filter(
+      (thread) => thread.parallelRun?.runId === h.input.runId,
+    );
+    const attached = pending.find((thread) => thread.parallelRun?.index === 0)!;
+    const moved = path.join(h.root, "moved-attempt");
+    git(h.repo, "worktree", "move", attached.worktreePath!, moved);
+    await expect(fs.stat(attached.worktreePath!)).rejects.toMatchObject({ code: "ENOENT" });
+
+    await expect(
+      h.runtime.runPromise(startParallelRun(h.input, { ...h, git: h.core })),
+    ).rejects.toThrow("An unfinished attempt has changed");
+
+    const after = (await h.runtime.runPromise(h.query.getSnapshot())).threads.filter(
+      (thread) => thread.parallelRun?.runId === h.input.runId,
+    );
+    expect(after).toHaveLength(3);
+    expect(after.every((thread) => thread.session === null && thread.messages.length === 0)).toBe(
+      true,
+    );
+    expect(git(h.repo, "worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(2);
+    expect(await fs.readFile(path.join(moved, "base.txt"), "utf8")).toBe("base\n");
+  } finally {
+    await h.runtime.dispose();
+  }
+}, 30_000);
+
+it("rejects a source directory outside the frozen commit before staging any attempt", async () => {
+  const h = await harness();
+  try {
+    const workingDirectory = path.join(h.repo, "untracked-package");
+    await fs.mkdir(workingDirectory);
+    await fs.writeFile(path.join(workingDirectory, "package.json"), "{}");
+    await h.runtime.runPromise(
+      h.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.makeUnsafe("untracked-source-cwd"),
+        threadId: h.input.sourceThreadId,
+        workingDirectory,
+      }),
+    );
+
+    await expect(
+      h.runtime.runPromise(startParallelRun(h.input, { ...h, git: h.core })),
+    ).rejects.toThrow("The source has no repository workspace");
+    const staged = (await h.runtime.runPromise(h.query.getShellSnapshot())).threads.filter(
+      (thread) => thread.parallelRun?.runId === h.input.runId,
+    );
+    expect(staged).toEqual([]);
+    expect(git(h.repo, "worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(1);
+
+    git(h.repo, "add", ".");
+    git(h.repo, "commit", "-m", "track source directory");
+    const result = await h.runtime.runPromise(startParallelRun(h.input, { ...h, git: h.core }));
+    expect(result.threadIds).toHaveLength(3);
+    expect(result.baseCommit).toBe(git(h.repo, "rev-parse", "HEAD"));
+  } finally {
+    await h.runtime.dispose();
+  }
+}, 30_000);
+
+it.each([false, true])(
+  "recovers through linked worktree storage with linked source checkout=%s",
+  async (linkedSource) => {
+    const h = await harness();
+    try {
+      const relativeCwd = path.join("packages", "app");
+      await fs.mkdir(path.join(h.repo, relativeCwd), { recursive: true });
+      await fs.writeFile(path.join(h.repo, relativeCwd, "package.txt"), "frozen linked directory");
+      git(h.repo, "add", ".");
+      git(h.repo, "commit", "-m", "nested source");
+      const base = git(h.repo, "rev-parse", "HEAD");
+      const linkedCheckout = path.join(h.root, "linked-source");
+      await fs.symlink(h.repo, linkedCheckout, "junction");
+      await h.runtime.runPromise(
+        h.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.makeUnsafe("linked-source-cwd"),
+          threadId: h.input.sourceThreadId,
+          workingDirectory: path.join(linkedSource ? linkedCheckout : h.repo, relativeCwd),
+        }),
+      );
+      const linkedWorktrees = path.join(h.root, "home", "worktrees");
+      const physicalWorktrees = path.join(h.root, "physical-worktrees");
+      await fs.mkdir(physicalWorktrees);
+      await fs.symlink(physicalWorktrees, linkedWorktrees, "junction");
+
+      await expect(
+        h.runtime.runPromise(
+          startParallelRun(h.input, {
+            ...h,
+            git: h.core,
+            dispatch: (command) =>
+              h
+                .dispatch(command)
+                .pipe(
+                  Effect.flatMap((receipt) =>
+                    command.type === "thread.meta.update"
+                      ? Effect.fail(new Error("interrupted after linked attachment"))
+                      : Effect.succeed(receipt),
+                  ),
+                ),
+          }),
+        ),
+      ).rejects.toThrow("interrupted after linked attachment");
+
+      const result = await h.runtime.runPromise(startParallelRun(h.input, { ...h, git: h.core }));
+      const attempts = await h.runtime.runPromise(h.query.getThreadShellsByIds(result.threadIds));
+      const physicalWorktreeRoot = await fs.realpath(physicalWorktrees);
+      expect(result.baseCommit).toBe(base);
+      expect(attempts).toHaveLength(3);
+      for (const attempt of attempts) {
+        expect(attempt.worktreePath).toContain(linkedWorktrees + path.sep);
+        expect(await fs.realpath(attempt.worktreePath!)).toContain(physicalWorktreeRoot + path.sep);
+        expect(attempt.workingDirectory).toBe(path.join(attempt.worktreePath!, relativeCwd));
+        expect(git(attempt.workingDirectory!, "rev-parse", "HEAD")).toBe(base);
+        expect(await fs.readFile(path.join(attempt.workingDirectory!, "package.txt"), "utf8")).toBe(
+          "frozen linked directory",
+        );
+      }
+    } finally {
+      await h.runtime.dispose();
+    }
+  },
+  30_000,
+);
+
+it("refuses to launch from a source subdirectory linked outside its checkout", async () => {
+  const h = await harness();
+  try {
+    const otherCheckout = path.join(h.root, "other-checkout");
+    git(h.repo, "worktree", "add", "--detach", otherCheckout, "HEAD");
+    const escapedDirectory = path.join(h.repo, "escaped-directory");
+    await fs.symlink(otherCheckout, escapedDirectory, "junction");
+    await h.runtime.runPromise(
+      h.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.makeUnsafe("escaped-source-cwd"),
+        threadId: h.input.sourceThreadId,
+        workingDirectory: escapedDirectory,
+      }),
+    );
+
+    await expect(
+      h.runtime.runPromise(startParallelRun(h.input, { ...h, git: h.core })),
+    ).rejects.toThrow("The source directory is outside its repository");
+    const attempts = (await h.runtime.runPromise(h.query.getShellSnapshot())).threads.filter(
+      (thread) => thread.parallelRun?.runId === h.input.runId,
+    );
+    expect(attempts).toEqual([]);
+    expect(git(h.repo, "worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(2);
+  } finally {
+    await h.runtime.dispose();
+  }
+}, 30_000);

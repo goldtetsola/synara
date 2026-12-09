@@ -1,6 +1,6 @@
 import type { NativeApi, OrchestrationThread, ThreadId } from "@synara/contracts";
-import { archiveThreadFromClient } from "./threadArchive";
 import { escapeJsonForTaggedBlock } from "@synara/shared/browserAnnotationPrompt";
+import { newCommandId } from "./utils";
 
 export function parallelAttemptSettled(thread: {
   latestTurn: { state: string } | null;
@@ -16,28 +16,55 @@ export function parallelAttemptSettled(thread: {
   );
 }
 
+export function parallelAttemptModelSelection(
+  thread: Pick<OrchestrationThread, "parallelRun" | "modelSelection">,
+) {
+  const run = thread.parallelRun;
+  return run?.request?.attempts[run.index] ?? thread.modelSelection;
+}
+
+export function parallelAttemptTranscript(
+  thread: Pick<OrchestrationThread, "parallelRun" | "messages"> | null | undefined,
+) {
+  if (!thread?.parallelRun) return { task: "", answer: undefined };
+  const run = thread.parallelRun;
+  // The launch command gives the original request a stable message ID, and
+  // detail snapshots bind it to the admitted provider turn.
+  const messageId = `parallel:${run.runId}:prompt:${run.index}`;
+  const original = thread.messages.find(
+    (message) => message.role === "user" && message.id === messageId,
+  );
+  const task = run.request?.prompt ?? original?.text ?? "";
+  if (!original?.turnId || original.text !== task) return { task, answer: undefined };
+  const answer = thread.messages.findLast(
+    (message) => message.role === "assistant" && message.turnId === original.turnId,
+  )?.text;
+  return { task, answer };
+}
+
 export function parallelComparisonPrompt(attempts: readonly OrchestrationThread[]): string {
   let excerptLimit = 16_000;
+  const originalAttempts = attempts.slice(0, 3).map((thread) => ({
+    thread,
+    model: parallelAttemptModelSelection(thread),
+    transcript: parallelAttemptTranscript(thread),
+  }));
   const encode = () => {
     const data = {
-      task:
-        attempts[0]?.messages
-          .find((message) => message.role === "user")
-          ?.text.slice(0, excerptLimit) ?? "",
-      attempts: attempts.slice(0, 3).map((thread) => {
-        const answer =
-          thread.messages.findLast((message) => message.role === "assistant")?.text ??
-          "No final answer recorded.";
+      task: originalAttempts[0]?.transcript.task.slice(0, excerptLimit) ?? "",
+      attempts: originalAttempts.map(({ thread, model, transcript }) => {
+        const answer = transcript.answer ?? "No final answer recorded.";
         return {
           index: (thread.parallelRun?.index ?? 0) + 1,
-          model: `${thread.modelSelection.provider}/${thread.modelSelection.model}`,
+          model: `${model.provider}/${model.model}`,
           base: thread.parallelRun?.baseCommit,
           branch: thread.branch,
           worktree: thread.worktreePath,
           answer: answer.slice(0, excerptLimit),
-          ...(answer.length > excerptLimit
-            ? { note: "Answer excerpt; inspect the original attempt for the rest." }
-            : {}),
+          note:
+            answer.length > excerptLimit
+              ? "Answer excerpt; inspect the original attempt for the rest."
+              : undefined,
         };
       }),
     };
@@ -60,20 +87,14 @@ export function parallelComparisonPrompt(attempts: readonly OrchestrationThread[
 /** Archive losing conversations; existing explicit worktree removal retains its
  * dirty-file checks and confirmation. Never silently delete a losing branch. */
 export async function selectParallelRunAttempt(
-  api: NativeApi,
+  api: Pick<NativeApi["orchestration"], "dispatchCommand">,
   runId: string,
   winner: ThreadId,
 ): Promise<void> {
-  const snapshot = await api.orchestration.getShellSnapshot();
-  const attempts = snapshot.threads.filter((thread) => thread.parallelRun?.runId === runId);
-  if (
-    attempts.length !== attempts[0]?.parallelRun?.count ||
-    !attempts.some((thread) => thread.id === winner && !thread.archivedAt) ||
-    attempts.some((thread) => !parallelAttemptSettled(thread))
-  )
-    throw new Error("Wait for all attempts to finish or stop them before selecting one.");
-  for (const thread of attempts) {
-    if (thread.id !== winner && !thread.archivedAt)
-      await archiveThreadFromClient(api.orchestration, thread.id);
-  }
+  await api.dispatchCommand({
+    type: "thread.parallel-run.keep",
+    commandId: newCommandId(),
+    threadId: winner,
+    runId,
+  });
 }

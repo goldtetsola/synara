@@ -16,7 +16,6 @@ const harness = vi.hoisted(() => ({
   summaries: {} as Record<string, unknown>,
   startParallelRun: vi.fn(),
   getThreadDetailSnapshot: vi.fn(),
-  getShellSnapshot: vi.fn(),
   dispatchCommand: vi.fn(async () => ({ sequence: 1 })),
   readWorkingTreeDiff: vi.fn(async () => ({ patch: "+independent change", truncated: false })),
 }));
@@ -94,9 +93,18 @@ it("bounds attempts at three and retries a failed admission with the original re
     });
   const screen = await mount();
   await screen.getByRole("button", { name: "Parallel run" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Attempt 1 GPT-5 Codex", exact: true }))
+    .toBeEnabled();
+  await expect
+    .element(screen.getByRole("button", { name: "Attempt 2 GPT-5 Codex", exact: true }))
+    .toBeEnabled();
   await screen.getByRole("textbox", { name: "Task for every attempt" }).fill("Implement the task");
   await screen.getByRole("button", { name: "Add third attempt" }).click();
   await expect.element(screen.getByText("Attempt 3")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Attempt 3 GPT-5 Codex", exact: true }))
+    .toBeEnabled();
   await vi.waitFor(() =>
     expect(getComputedStyle(document.querySelector('[role="dialog"]')!).opacity).toBe("1"),
   );
@@ -111,7 +119,7 @@ it("bounds attempts at three and retries a failed admission with the original re
   expect(harness.startParallelRun.mock.calls[0]?.[0].attempts).toHaveLength(3);
 });
 
-it("shows answers and diffs, then preserves the winner and archives only its sibling", async () => {
+it("shows original answers and requests one atomic keep for the selected attempt", async () => {
   const parallelRun = {
     runId: "run",
     index: 0,
@@ -119,10 +127,21 @@ it("shows answers and diffs, then preserves the winner and archives only its sib
     baseCommit: "a".repeat(40),
     requestHash: "b".repeat(64),
   };
+  const request = {
+    runId: parallelRun.runId,
+    sourceThreadId: ThreadId.makeUnsafe("source"),
+    prompt: "Implement the task",
+    createdAt: "2026-10-11T10:00:00.000Z",
+    runtimeMode: "approval-required" as const,
+    interactionMode: "default" as const,
+    attempts: [selection, selection],
+  };
+  const launchTurnId = TurnId.makeUnsafe("launch");
+  const continuationTurnId = TurnId.makeUnsafe("continuation");
   const first = makeReadModelThread({
-    parallelRun,
+    parallelRun: { ...parallelRun, request },
     latestTurn: {
-      turnId: TurnId.makeUnsafe("turn"),
+      turnId: continuationTurnId,
       state: "completed",
       requestedAt: "2026-10-11T10:00:00.000Z",
       startedAt: null,
@@ -131,43 +150,106 @@ it("shows answers and diffs, then preserves the winner and archives only its sib
     },
     worktreePath: "/attempt-one",
     branch: "attempt-one",
-    messages: [
-      {
-        id: MessageId.makeUnsafe("answer"),
-        role: "assistant",
-        text: "Implemented the task with focused validation.",
-        turnId: null,
-        streaming: false,
-        source: "native",
-        createdAt: "2026-10-11T10:01:00.000Z",
-        updatedAt: "2026-10-11T10:01:00.000Z",
-      },
-    ],
+    messages: (
+      [
+        ["parallel:run:prompt:0", "user", "Implement the task", launchTurnId],
+        ["answer", "assistant", "Implemented the task with focused validation.", launchTurnId],
+        ["follow-up", "user", "What is the project license?", continuationTurnId],
+        ["follow-up-answer", "assistant", "The license is MIT.", continuationTurnId],
+      ] as const
+    ).map(([messageId, role, text, turnId]) => ({
+      id: MessageId.makeUnsafe(messageId),
+      role,
+      text,
+      turnId,
+      streaming: false,
+      source: "native",
+      createdAt: "2026-10-11T10:01:00.000Z",
+      updatedAt: "2026-10-11T10:01:00.000Z",
+    })),
   });
   const second = {
     ...first,
     id: ThreadId.makeUnsafe("second"),
-    parallelRun: { ...parallelRun, index: 1 },
+    parallelRun: { ...parallelRun, index: 1, request },
     branch: "attempt-two",
     worktreePath: "/attempt-two",
+    latestTurn: { ...first.latestTurn!, turnId: launchTurnId },
+    messages: [
+      { ...first.messages[0]!, id: MessageId.makeUnsafe("parallel:run:prompt:1") },
+      { ...first.messages[1]!, text: "Second attempt answer." },
+    ],
   };
-  harness.summaries = { [first.id]: first, [second.id]: second };
-  harness.getShellSnapshot.mockResolvedValue({ threads: [first, second] });
+  harness.summaries = {
+    [first.id]: { ...first, parallelRun },
+    [second.id]: { ...second, parallelRun: { ...parallelRun, index: 1 } },
+  };
   harness.getThreadDetailSnapshot.mockImplementation(async ({ threadId }) => ({
     thread: threadId === first.id ? first : second,
   }));
   const screen = await mount(makeThread({ parallelRun }));
   await screen.getByRole("button", { name: "Compare attempts" }).click();
   await expect.element(screen.getByText("attempt-two", { exact: true })).toBeVisible();
+  await expect
+    .element(screen.getByText("Implemented the task with focused validation."), { timeout: 2_000 })
+    .toBeVisible();
+  await expect.element(screen.getByText("Second attempt answer.")).toBeVisible();
+  await expect.element(screen.getByText("The license is MIT.")).not.toBeInTheDocument();
   await expect.element(screen.getByRole("button", { name: "Compare in new thread" })).toBeEnabled();
   await vi.waitFor(() =>
     expect(getComputedStyle(document.querySelector('[role="dialog"]')!).opacity).toBe("1"),
   );
   await page.screenshot({ path: "node_modules/.cache/parallel-run-compare.png" });
-  await screen.getByRole("button", { name: "Keep this attempt" }).first().click();
+  const keepButtons = screen.getByRole("button", { name: /^Keep this attempt/ });
+  const keepFirstName = `Keep this attempt Attempt 1 · ${selection.model}`;
+  await expect.element(keepButtons.first(), { timeout: 2_000 }).toHaveAccessibleName(keepFirstName);
+  await expect
+    .element(keepButtons.nth(1), { timeout: 2_000 })
+    .toHaveAccessibleName(`Keep this attempt Attempt 2 · ${selection.model}`);
+  await screen.getByRole("button", { name: keepFirstName, exact: true }).click();
   await vi.waitFor(() => expect(harness.dispatchCommand).toHaveBeenCalledOnce());
   expect(harness.dispatchCommand).toHaveBeenCalledWith(
-    expect.objectContaining({ type: "thread.archive", threadId: second.id }),
+    expect.objectContaining({
+      type: "thread.parallel-run.keep",
+      runId: parallelRun.runId,
+      threadId: first.id,
+    }),
+  );
+});
+
+it("reports a stale attempt while still stopping its active sibling", async () => {
+  const parallelRun = {
+    runId: "run",
+    index: 0,
+    count: 2,
+    baseCommit: "a".repeat(40),
+    requestHash: "b".repeat(64),
+  };
+  const first = makeReadModelThread({ parallelRun });
+  const second = makeReadModelThread({
+    id: ThreadId.makeUnsafe("second"),
+    parallelRun: { ...parallelRun, index: 1 },
+    latestTurn: {
+      turnId: TurnId.makeUnsafe("active"),
+      state: "running",
+      requestedAt: "2026-10-11T10:00:00.000Z",
+      startedAt: "2026-10-11T10:00:00.000Z",
+      completedAt: null,
+      assistantMessageId: null,
+    },
+  });
+  harness.summaries = { [first.id]: first, [second.id]: second };
+  harness.getThreadDetailSnapshot.mockImplementation(async ({ threadId }) => ({
+    thread: threadId === first.id ? first : second,
+  }));
+  harness.dispatchCommand.mockRejectedValueOnce(new Error("Attempt no longer exists"));
+
+  const screen = await mount(makeThread({ parallelRun }));
+  await screen.getByRole("button", { name: "Compare attempts" }).click();
+  await screen.getByRole("button", { name: "Stop all attempts", exact: true }).click();
+  await expect.element(screen.getByRole("alert")).toHaveTextContent("Attempt no longer exists");
+  expect(harness.dispatchCommand).toHaveBeenCalledWith(
+    expect.objectContaining({ type: "thread.turn.interrupt", threadId: second.id }),
   );
 });
 
@@ -190,14 +272,17 @@ it("recovers an incomplete launch after reload using its durable request", async
     request,
   };
   const thread = makeReadModelThread({ parallelRun });
-  harness.summaries = { [thread.id]: thread };
+  const { request: _, ...shellRun } = parallelRun;
+  harness.summaries = { [thread.id]: { ...thread, parallelRun: shellRun } };
   harness.getThreadDetailSnapshot.mockResolvedValue({ thread });
   harness.startParallelRun.mockResolvedValue({
     threadIds: [thread.id, ThreadId.makeUnsafe("second")],
     baseCommit: parallelRun.baseCommit,
   });
-  const screen = await mount(makeThread({ parallelRun }));
+  const screen = await mount(makeThread({ parallelRun: shellRun }));
   await screen.getByRole("button", { name: "Compare attempts" }).click();
-  await screen.getByRole("button", { name: "Resume launch" }).click();
+  const resume = screen.getByRole("button", { name: "Resume launch" });
+  await expect.element(resume, { timeout: 2_000 }).toBeEnabled();
+  await resume.click();
   await vi.waitFor(() => expect(harness.startParallelRun).toHaveBeenCalledWith(request));
 });

@@ -247,6 +247,7 @@ const ProjectionManagedWorktreeThreadRowSchema = Schema.Struct({
   deletedAt: ProjectionThread.fields.deletedAt,
   worktreePath: ProjectionThread.fields.worktreePath,
   associatedWorktreePath: ProjectionThread.fields.associatedWorktreePath,
+  retainOnArchive: Schema.BooleanFromBit,
 });
 const ProjectionThreadActivityDbRowSchema = ProjectionThreadActivity.mapFields(
   Struct.assign({
@@ -1457,7 +1458,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           archived_at AS "archivedAt",
           deleted_at AS "deletedAt",
           worktree_path AS "worktreePath",
-          associated_worktree_path AS "associatedWorktreePath"
+          associated_worktree_path AS "associatedWorktreePath",
+          parallel_run_json IS NOT NULL AS "retainOnArchive"
         FROM projection_threads
         WHERE worktree_path IS NOT NULL
            OR associated_worktree_path IS NOT NULL
@@ -3866,6 +3868,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               deletedAt: row.deletedAt ?? null,
               worktreePath: row.worktreePath ?? null,
               associatedWorktreePath: row.associatedWorktreePath ?? null,
+              retainOnArchive: row.retainOnArchive,
             }),
           ),
         ),

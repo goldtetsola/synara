@@ -12,7 +12,7 @@ import {
 } from "@synara/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { Schema } from "effect";
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { ensureNativeApi } from "~/nativeApi";
 import { useStore } from "~/store";
 import { useComposerDraftStore } from "~/composerDraftStore";
@@ -23,7 +23,9 @@ import { newCommandId, newMessageId, newThreadId } from "~/lib/utils";
 import { promoteThreadCreate } from "~/lib/threadCreatePromotion";
 import { buildDraftThreadRenameCreateInput } from "~/lib/threadRename";
 import {
+  parallelAttemptModelSelection,
   parallelAttemptSettled,
+  parallelAttemptTranscript,
   parallelComparisonPrompt,
   selectParallelRunAttempt,
 } from "~/lib/parallelRuns";
@@ -61,6 +63,7 @@ export function ParallelRunsControl(props: {
   >;
   onNavigate: (id: ThreadId) => void;
 }) {
+  const attemptLabelId = useId();
   const [open, setOpen] = useState(false);
   const [comparison, setComparison] = useState<{
     create: Extract<ClientOrchestrationCommand, { type: "thread.create" }>;
@@ -113,9 +116,13 @@ export function ParallelRunsControl(props: {
     refetchInterval: open && runId ? 3_000 : false,
   });
   const incompleteLaunch =
-    !!props.thread.parallelRun?.request &&
-    (attempts.length !== props.thread.parallelRun.count ||
-      attempts.some((attempt) => !attempt.latestTurn && !attempt.session));
+    attempts.length !== props.thread.parallelRun?.count ||
+    attempts.some((attempt) => !attempt.latestTurn && !attempt.session);
+  const recoveryRequest = incompleteLaunch
+    ? (props.thread.parallelRun?.request ??
+      details.data?.find(({ thread }) => thread?.parallelRun?.request)?.thread?.parallelRun
+        ?.request)
+    : undefined;
   const settled =
     attempts.length === props.thread.parallelRun?.count && attempts.every(parallelAttemptSettled);
   const perform = async (action: () => Promise<void>) => {
@@ -253,8 +260,9 @@ export function ParallelRunsControl(props: {
             >
               {attempts.map((attempt, index) => (
                 <section key={attempt.id} className="min-w-0 rounded-lg border p-3">
-                  <h3 className="font-medium">
-                    Attempt {attempt.parallelRun!.index + 1} · {attempt.modelSelection.model}
+                  <h3 id={`${attemptLabelId}-${index}`} className="font-medium">
+                    Attempt {attempt.parallelRun!.index + 1} ·{" "}
+                    {parallelAttemptModelSelection(details.data?.[index]?.thread ?? attempt).model}
                   </h3>
                   <p className="break-all text-ui-xs text-muted-foreground">{attempt.branch}</p>
                   <p>
@@ -264,9 +272,7 @@ export function ParallelRunsControl(props: {
                         (attempt.session?.status === "error" ? "Failed to start" : "Starting"))}
                   </p>
                   <pre className="max-h-64 overflow-auto whitespace-pre-wrap font-sans">
-                    {details.data?.[index]?.thread?.messages.findLast(
-                      (message) => message.role === "assistant",
-                    )?.text ??
+                    {parallelAttemptTranscript(details.data?.[index]?.thread).answer ??
                       (parallelAttemptSettled(attempt)
                         ? "No final answer recorded."
                         : "Waiting for an answer…")}
@@ -292,11 +298,17 @@ export function ParallelRunsControl(props: {
                       Open
                     </Button>
                     <Button
+                      id={`${attemptLabelId}-keep-${index}`}
+                      aria-labelledby={`${attemptLabelId}-keep-${index} ${attemptLabelId}-${index}`}
                       size="sm"
                       disabled={!settled || pending || !!attempt.archivedAt}
                       onClick={() =>
                         void perform(async () => {
-                          await selectParallelRunAttempt(ensureNativeApi(), runId, attempt.id);
+                          await selectParallelRunAttempt(
+                            ensureNativeApi().orchestration,
+                            runId,
+                            attempt.id,
+                          );
                           setOpen(false);
                           props.onNavigate(attempt.id);
                         })
@@ -319,7 +331,7 @@ export function ParallelRunsControl(props: {
               />
               {selections.map((selection, index) => (
                 <div key={`attempt-${index + 1}`} className="flex items-center gap-2 text-ui">
-                  <span>Attempt {index + 1}</span>
+                  <span id={`${attemptLabelId}-${index}`}>Attempt {index + 1}</span>
                   <ProviderModelPicker
                     {...props.picker}
                     provider={selection.provider}
@@ -328,6 +340,7 @@ export function ParallelRunsControl(props: {
                       ? { selectedProviderInstanceId: selection.instanceId }
                       : {})}
                     lockedProvider={null}
+                    triggerLabelledBy={`${attemptLabelId}-${index}`}
                     disabled={pending || !!request}
                     onProviderModelChange={(provider: ProviderKind, model, instanceId) =>
                       setSelections((values) =>
@@ -384,14 +397,13 @@ export function ParallelRunsControl(props: {
           <DialogFooter>
             {runId ? (
               <>
-                {incompleteLaunch ? (
+                {recoveryRequest ? (
                   <Button
                     disabled={pending}
                     onClick={() =>
                       void perform(async () => {
-                        const recovered = await ensureNativeApi().orchestration.startParallelRun(
-                          props.thread.parallelRun!.request!,
-                        );
+                        const recovered =
+                          await ensureNativeApi().orchestration.startParallelRun(recoveryRequest);
                         await details.refetch();
                         setOpen(false);
                         props.onNavigate(recovered.threadIds[0]!);
@@ -406,13 +418,19 @@ export function ParallelRunsControl(props: {
                   disabled={pending || settled}
                   onClick={() =>
                     void perform(async () => {
-                      for (const attempt of attempts)
-                        await ensureNativeApi().orchestration.dispatchCommand({
-                          type: "thread.turn.interrupt",
-                          commandId: newCommandId(),
-                          threadId: attempt.id,
-                          createdAt: new Date().toISOString(),
-                        });
+                      const api = ensureNativeApi().orchestration;
+                      const results = await Promise.allSettled(
+                        attempts.map(async (attempt) =>
+                          api.dispatchCommand({
+                            type: "thread.turn.interrupt",
+                            commandId: newCommandId(),
+                            threadId: attempt.id,
+                            createdAt: new Date().toISOString(),
+                          }),
+                        ),
+                      );
+                      const failure = results.find((result) => result.status === "rejected");
+                      if (failure) throw failure.reason;
                     })
                   }
                 >

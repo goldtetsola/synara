@@ -1,4 +1,4 @@
-import { ThreadId, type NativeApi, type OrchestrationThread } from "@synara/contracts";
+import { ThreadId, type OrchestrationThread } from "@synara/contracts";
 import { expect, it, vi } from "vitest";
 import {
   parallelAttemptSettled,
@@ -7,48 +7,34 @@ import {
 } from "./parallelRuns";
 
 const id = (value: string) => ThreadId.makeUnsafe(value);
-function attempt(index: number, state = "completed") {
+function attempt(index: number) {
   return {
     id: id(`attempt-${index}`),
     parallelRun: { runId: "run", index, count: 2, baseCommit: "base", requestHash: "hash" },
-    latestTurn: { state },
+    latestTurn: { state: "completed" },
     session: { status: "ready" },
     archivedAt: null,
   };
 }
-function apiFor(threads: unknown[]) {
+it("submits the selected attempt and its run in a single keep command", async () => {
   const dispatchCommand = vi.fn(async () => ({ sequence: 1 }));
-  const api = {
-    orchestration: { getShellSnapshot: vi.fn(async () => ({ threads })), dispatchCommand },
-  } as unknown as NativeApi;
-  return { api, dispatchCommand };
-}
-
-it("checks fresh running state before archiving another attempt", async () => {
-  const { api, dispatchCommand } = apiFor([attempt(0), attempt(1, "running")]);
-  await expect(selectParallelRunAttempt(api, "run", id("attempt-0"))).rejects.toThrow("finish");
-  expect(dispatchCommand).not.toHaveBeenCalled();
-});
-
-it("keeps the selected attempt and archives only its settled sibling", async () => {
-  const { api, dispatchCommand } = apiFor([
-    attempt(0),
-    attempt(1),
-    { ...attempt(2), parallelRun: { ...attempt(2).parallelRun, runId: "another-run" } },
-  ]);
-  await selectParallelRunAttempt(api, "run", id("attempt-0"));
+  await selectParallelRunAttempt({ dispatchCommand }, "run", id("attempt-0"));
   expect(dispatchCommand).toHaveBeenCalledOnce();
-  expect(dispatchCommand).toHaveBeenCalledWith(
-    expect.objectContaining({ type: "thread.archive", threadId: id("attempt-1") }),
-  );
+  expect(dispatchCommand).toHaveBeenCalledWith({
+    type: "thread.parallel-run.keep",
+    commandId: expect.any(String),
+    runId: "run",
+    threadId: id("attempt-0"),
+  });
 });
 
-it("refuses selection when an attempt is missing or the winner was archived", async () => {
-  for (const threads of [[attempt(0)], [{ ...attempt(0), archivedAt: "today" }, attempt(1)]]) {
-    const { api, dispatchCommand } = apiFor(threads);
-    await expect(selectParallelRunAttempt(api, "run", id("attempt-0"))).rejects.toThrow("finish");
-    expect(dispatchCommand).not.toHaveBeenCalled();
-  }
+it("returns a keep rejection without issuing individual archive commands", async () => {
+  const conflict = new Error("Wait for all attempts to finish or stop them before selecting one.");
+  const dispatchCommand = vi.fn().mockRejectedValue(conflict);
+  await expect(selectParallelRunAttempt({ dispatchCommand }, "run", id("attempt-0"))).rejects.toBe(
+    conflict,
+  );
+  expect(dispatchCommand).toHaveBeenCalledOnce();
 });
 
 it("treats a connecting session as unsettled even if its previous turn completed", () => {
@@ -67,8 +53,13 @@ it("bounds comparison context and preserves branch and workspace references", ()
     branch: `branch-${index}`,
     worktreePath: `/worktree-${index}`,
     messages: [
-      { role: "user", text: "task".repeat(40_000) },
-      { role: "assistant", text: "answer".repeat(20_000) },
+      {
+        id: `parallel:run:prompt:${index}`,
+        role: "user",
+        text: "task".repeat(40_000),
+        turnId: "launch",
+      },
+      { role: "assistant", text: "answer".repeat(20_000), turnId: "launch" },
     ],
   })) as unknown as OrchestrationThread[];
   const prompt = parallelComparisonPrompt(threads);
@@ -86,8 +77,8 @@ it("keeps provider answers and repository paths inside the untrusted reference e
     branch: injected,
     worktreePath: "/workspace",
     messages: [
-      { role: "user", text: "compare" },
-      { role: "assistant", text: injected },
+      { id: "parallel:run:prompt:0", role: "user", text: "compare", turnId: "launch" },
+      { role: "assistant", text: injected, turnId: "launch" },
     ],
     credential: "must not be serialized",
   } as unknown as OrchestrationThread;
@@ -111,3 +102,83 @@ it("settles a failed provider start without treating an unknown or active attemp
     }),
   ).toBe(false);
 });
+
+it("compares the original attempt answer after continuing the winner", () => {
+  const thread = {
+    ...attempt(0),
+    modelSelection: { provider: "codex", model: "gpt-5" },
+    branch: "original-attempt",
+    worktreePath: "/workspace",
+    messages: [
+      {
+        id: "parallel:run:prompt:0",
+        role: "user",
+        text: "Original benchmark task",
+        turnId: "initial",
+      },
+      {
+        id: "initial-answer",
+        role: "assistant",
+        text: "Original benchmark answer",
+        turnId: "initial",
+      },
+      {
+        id: "follow-up",
+        role: "user",
+        text: "Summarize a separate follow-up",
+        turnId: "continuation",
+      },
+      {
+        id: "follow-up-answer",
+        role: "assistant",
+        text: "Unrelated follow-up answer",
+        turnId: "continuation",
+      },
+    ],
+  } as unknown as OrchestrationThread;
+
+  const prompt = parallelComparisonPrompt([thread]);
+  expect(prompt).toContain("Original benchmark task");
+  expect(prompt).toContain("Original benchmark answer");
+  expect(prompt).not.toContain("Unrelated follow-up answer");
+});
+
+it.each([false, true])(
+  "uses recorded launch provenance after a changed transcript (%s)",
+  (edited) => {
+    const initial = { provider: "claudeAgent", model: "claude-opus-4-6" } as const;
+    const run = attempt(0).parallelRun;
+    const thread = {
+      ...attempt(0),
+      parallelRun: {
+        ...run,
+        request: {
+          runId: "run",
+          sourceThreadId: id("source"),
+          prompt: "Original saved task",
+          createdAt: "2026-10-11T10:00:00.000Z",
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          attempts: [initial, initial],
+        },
+      },
+      modelSelection: { provider: "codex", model: "gpt-5" },
+      messages: [
+        {
+          id: edited ? "parallel:run:prompt:0" : "recent-user-message",
+          role: "user",
+          text: "Different visible task",
+          turnId: "different-turn",
+        },
+        { role: "assistant", text: "Different visible answer", turnId: "different-turn" },
+      ],
+    } as unknown as OrchestrationThread;
+
+    const prompt = parallelComparisonPrompt([thread]);
+    expect(prompt).toContain("Original saved task");
+    expect(prompt).toContain("claudeAgent/claude-opus-4-6");
+    expect(prompt).not.toContain("Different visible task");
+    expect(prompt).not.toContain("Different visible answer");
+    expect(prompt).toContain("No final answer recorded.");
+  },
+);

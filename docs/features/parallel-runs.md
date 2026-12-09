@@ -23,6 +23,9 @@ provider answers and repository references are sent as tagged untrusted JSON; th
 do not authorize tools, credential access or file changes. The budget applies to
 the escaped prompt, and retries reuse the original comparison operation IDs.
 
+The comparison uses each attempt's original answer even when the conversation
+has since continued.
+
 The server saves the batch request and the source conversation's working directory
 relative to the repository root before creating the first worktree. Resuming a
 partial launch uses the original directory, including any nested package path.
