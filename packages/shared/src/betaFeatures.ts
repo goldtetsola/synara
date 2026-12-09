@@ -68,7 +68,18 @@ export const DESIGN_CANVAS_BETA_FEATURE = "design-canvas";
 
 export const SSH_HOSTS_BETA_FEATURE = "ssh-hosts";
 
-export const BETA_ONLY_FEATURES: readonly BetaOnlyFeature[] = [SSH_HOSTS_BETA_FEATURE];
+/**
+ * Quick chat (Beta only): the floating prompt window the `quickChat.toggle` global
+ * shortcut opens from any app. The desktop main process is the gate: it is the only
+ * place a global shortcut can be registered or the window created (see
+ * `@synara/shared/quickChat`). Stable keeps the shortcut rule inert.
+ */
+export const QUICK_CHAT_BETA_FEATURE = "quick-chat";
+
+export const BETA_ONLY_FEATURES: readonly BetaOnlyFeature[] = [
+  SSH_HOSTS_BETA_FEATURE,
+  QUICK_CHAT_BETA_FEATURE,
+];
 
 /**
  * Whether a Beta-only feature is on for this host. Only the Stable
